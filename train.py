@@ -27,6 +27,8 @@ LATENT_DIM = 128
 DECODER_HIDDEN = 256
 NUM_XBLOCKS = 2
 NUM_HEADS = 4
+BATCH_SIZE = 8
+CLAMP_B = False
 
 DEVICE = torch.device(
     "cuda"
@@ -90,7 +92,6 @@ class CrossBlock(nn.Module):
 class PIFSModel(nn.Module):
     def __init__(self) -> None:
         super().__init__()
-        self.latent = nn.Parameter(0.01 * torch.randn(1, LATENT_DIM))
         self.range_decoder = EmbedDecoder(N_RANGE)
         self.domain_decoder = EmbedDecoder(N_DOMAIN)
         self.range_norm = nn.LayerNorm(EMBED_DIM)
@@ -105,19 +106,24 @@ class PIFSModel(nn.Module):
         self.range_b = nn.Linear(EMBED_DIM, ATTN_DIM, bias=False)
         self.domain_b = nn.Linear(EMBED_DIM, ATTN_DIM, bias=False)
 
-    def forward(self, img: torch.Tensor) -> torch.Tensor:
+    def embeddings_from_z(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        range_embed = self.range_norm(self.range_decoder(z))
+        domain_embed = self.domain_norm(self.domain_decoder(z))
+        for block in self.cross_blocks:
+            range_embed, domain_embed = block(range_embed, domain_embed)
+        return range_embed, domain_embed
+
+    def apply_map(
+        self,
+        img: torch.Tensor,
+        range_embed: torch.Tensor,
+        domain_embed: torch.Tensor,
+    ) -> torch.Tensor:
         batch_size, _, h, w = img.shape
         assert h == IMG_SIZE and w == IMG_SIZE, "Only 28x28 images are supported."
 
         domain_tokens = F.unfold(img, kernel_size=DOMAIN_SIZE, stride=DOMAIN_SIZE)
         domain_tokens = domain_tokens.transpose(1, 2)
-
-        z = self.latent
-        range_embed = self.range_norm(self.range_decoder(z))
-        domain_embed = self.domain_norm(self.domain_decoder(z))
-
-        for block in self.cross_blocks:
-            range_embed, domain_embed = block(range_embed, domain_embed)
 
         domain_view = domain_tokens.contiguous().view(
             batch_size * N_DOMAIN, 1, DOMAIN_SIZE, DOMAIN_SIZE
@@ -126,30 +132,28 @@ class PIFSModel(nn.Module):
         domain_down = F.avg_pool2d(domain_view, kernel_size=pool_kernel, stride=pool_kernel)
         domain_down = domain_down.view(batch_size, N_DOMAIN, RANGE_SIZE * RANGE_SIZE)
 
-        range_proj = self.range_q(range_embed.squeeze(0))
-        domain_proj = self.domain_k(domain_embed.squeeze(0))
-        gamma_logits = torch.matmul(range_proj, domain_proj.T) / (
+        range_proj = self.range_q(range_embed)
+        domain_proj = self.domain_k(domain_embed)
+        gamma_logits = torch.matmul(range_proj, domain_proj.transpose(1, 2)) / (
             math.sqrt(ATTN_DIM) * TEMP
         )
-        gamma = torch.softmax(gamma_logits, dim=1)
+        gamma = torch.softmax(gamma_logits, dim=2)
 
         a_logits = torch.matmul(
-            self.range_a(range_embed.squeeze(0)), self.domain_a(domain_embed.squeeze(0)).T
+            self.range_a(range_embed), self.domain_a(domain_embed).transpose(1, 2)
         ) / (math.sqrt(ATTN_DIM) * TEMP)
         a = torch.tanh(a_logits) * SCALE_MAX
 
         b_logits = torch.matmul(
-            self.range_b(range_embed.squeeze(0)), self.domain_b(domain_embed.squeeze(0)).T
+            self.range_b(range_embed), self.domain_b(domain_embed).transpose(1, 2)
         ) / (math.sqrt(ATTN_DIM) * TEMP)
-        b_shift = b_logits
+        b_shift = torch.tanh(b_logits) if CLAMP_B else b_logits
 
-        domain_transformed = (
-            a.view(1, N_RANGE, N_DOMAIN, 1) * domain_down.view(batch_size, 1, N_DOMAIN, -1)
-            + b_shift.view(1, N_RANGE, N_DOMAIN, 1)
-        )
+        domain_down_exp = domain_down.unsqueeze(1)
+        domain_transformed = a.unsqueeze(-1) * domain_down_exp + b_shift.unsqueeze(-1)
 
-        gamma_batched = gamma.view(1, N_RANGE, N_DOMAIN, 1)
-        range_blocks = (gamma_batched * domain_transformed).sum(dim=2)
+        gamma_exp = gamma.unsqueeze(-1)
+        range_blocks = (gamma_exp * domain_transformed).sum(dim=2)
         range_blocks = range_blocks.permute(0, 2, 1)
 
         recon = F.fold(
@@ -159,6 +163,10 @@ class PIFSModel(nn.Module):
             stride=RANGE_SIZE,
         )
         return recon
+
+    def forward(self, img: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        range_embed, domain_embed = self.embeddings_from_z(z)
+        return self.apply_map(img, range_embed, domain_embed)
 
 
 def psnr(recon: torch.Tensor, target: torch.Tensor) -> float:
@@ -183,21 +191,25 @@ def main() -> None:
     optimizer = optim.Adam(model.parameters(), lr=LR)
 
     for step in range(1, TRAIN_STEPS + 1):
-        recon = model(target)
-        loss = F.mse_loss(recon, target)
+        z = torch.randn(BATCH_SIZE, LATENT_DIM, device=DEVICE)
+        target_batch = target.expand(BATCH_SIZE, -1, -1, -1)
+
+        recon = model(target_batch, z)
+        loss = F.mse_loss(recon, target_batch)
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
 
-        if step % 10 == 0 or step == 1:
-            print(f"step {step:02d} - loss {loss.item():.6f}")
+        if step % 50 == 0 or step == 1:
+            print(f"step {step:04d} - mse {loss.item():.6f}")
 
     with torch.no_grad():
-        noise_img = torch.rand_like(target)
-        iter_img = noise_img
+        z_sample = torch.randn(1, LATENT_DIM, device=DEVICE)
+        range_emb, domain_emb = model.embeddings_from_z(z_sample)
+        iter_img = torch.rand_like(target)
         for _ in range(16):
-            iter_img = model(iter_img)
+            iter_img = model.apply_map(iter_img, range_emb, domain_emb)
 
         final_psnr = psnr(iter_img, target)
         print(f"PSNR after 16 iterations from noise: {final_psnr:.2f} dB")
