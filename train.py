@@ -18,11 +18,15 @@ N_RANGE = (IMG_SIZE // RANGE_SIZE) ** 2
 EMBED_DIM = 256
 ATTN_DIM = 128
 SCALE_MAX = 1.5
-TEMP = 0.0001
-TRAIN_STEPS = 200
+TEMP = 1.0
+TRAIN_STEPS = 1000
 LR = 1e-3
 SEED = 42
 DATA_DIR = Path("data")
+LATENT_DIM = 128
+DECODER_HIDDEN = 256
+NUM_XBLOCKS = 2
+NUM_HEADS = 4
 
 DEVICE = torch.device(
     "cuda"
@@ -32,11 +36,68 @@ DEVICE = torch.device(
     else "cpu"
 )
 
+
+class EmbedDecoder(nn.Module):
+    def __init__(self, out_tokens: int) -> None:
+        super().__init__()
+        self.mlp = nn.Sequential(
+            nn.Linear(LATENT_DIM, DECODER_HIDDEN),
+            nn.ReLU(),
+            nn.Linear(DECODER_HIDDEN, out_tokens * EMBED_DIM),
+        )
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        out = self.mlp(z)
+        return out.view(z.shape[0], -1, EMBED_DIM)
+
+
+class CrossBlock(nn.Module):
+    def __init__(self, dim: int, num_heads: int) -> None:
+        super().__init__()
+        self.attn_r = nn.MultiheadAttention(dim, num_heads, batch_first=True)
+        self.attn_d = nn.MultiheadAttention(dim, num_heads, batch_first=True)
+        self.ff_r = nn.Sequential(
+            nn.Linear(dim, dim * 2),
+            nn.ReLU(),
+            nn.Linear(dim * 2, dim),
+        )
+        self.ff_d = nn.Sequential(
+            nn.Linear(dim, dim * 2),
+            nn.ReLU(),
+            nn.Linear(dim * 2, dim),
+        )
+        self.norm_r1 = nn.LayerNorm(dim)
+        self.norm_r2 = nn.LayerNorm(dim)
+        self.norm_d1 = nn.LayerNorm(dim)
+        self.norm_d2 = nn.LayerNorm(dim)
+
+    def forward(
+        self, range_emb: torch.Tensor, domain_emb: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        r, _ = self.attn_r(range_emb, domain_emb, domain_emb)
+        range_out = self.norm_r1(range_emb + r)
+        range_ff = self.ff_r(range_out)
+        range_out = self.norm_r2(range_out + range_ff)
+
+        d, _ = self.attn_d(domain_emb, range_emb, range_emb)
+        domain_out = self.norm_d1(domain_emb + d)
+        domain_ff = self.ff_d(domain_out)
+        domain_out = self.norm_d2(domain_out + domain_ff)
+
+        return range_out, domain_out
+
+
 class PIFSModel(nn.Module):
     def __init__(self) -> None:
         super().__init__()
-        self.range_embed = nn.Parameter(0.01 * torch.randn(N_RANGE, EMBED_DIM))
-        self.domain_embed = nn.Parameter(0.01 * torch.randn(N_DOMAIN, EMBED_DIM))
+        self.latent = nn.Parameter(0.01 * torch.randn(1, LATENT_DIM))
+        self.range_decoder = EmbedDecoder(N_RANGE)
+        self.domain_decoder = EmbedDecoder(N_DOMAIN)
+        self.range_norm = nn.LayerNorm(EMBED_DIM)
+        self.domain_norm = nn.LayerNorm(EMBED_DIM)
+        self.cross_blocks = nn.ModuleList(
+            [CrossBlock(EMBED_DIM, NUM_HEADS) for _ in range(NUM_XBLOCKS)]
+        )
         self.range_q = nn.Linear(EMBED_DIM, ATTN_DIM, bias=False)
         self.domain_k = nn.Linear(EMBED_DIM, ATTN_DIM, bias=False)
         self.range_a = nn.Linear(EMBED_DIM, ATTN_DIM, bias=False)
@@ -51,6 +112,13 @@ class PIFSModel(nn.Module):
         domain_tokens = F.unfold(img, kernel_size=DOMAIN_SIZE, stride=DOMAIN_SIZE)
         domain_tokens = domain_tokens.transpose(1, 2)
 
+        z = self.latent
+        range_embed = self.range_norm(self.range_decoder(z))
+        domain_embed = self.domain_norm(self.domain_decoder(z))
+
+        for block in self.cross_blocks:
+            range_embed, domain_embed = block(range_embed, domain_embed)
+
         domain_view = domain_tokens.contiguous().view(
             batch_size * N_DOMAIN, 1, DOMAIN_SIZE, DOMAIN_SIZE
         )
@@ -58,22 +126,23 @@ class PIFSModel(nn.Module):
         domain_down = F.avg_pool2d(domain_view, kernel_size=pool_kernel, stride=pool_kernel)
         domain_down = domain_down.view(batch_size, N_DOMAIN, RANGE_SIZE * RANGE_SIZE)
 
-        range_proj = self.range_q(self.range_embed)
-        domain_proj = self.domain_k(self.domain_embed)
+        range_proj = self.range_q(range_embed.squeeze(0))
+        domain_proj = self.domain_k(domain_embed.squeeze(0))
         gamma_logits = torch.matmul(range_proj, domain_proj.T) / (
             math.sqrt(ATTN_DIM) * TEMP
         )
         gamma = torch.softmax(gamma_logits, dim=1)
 
         a_logits = torch.matmul(
-            self.range_a(self.range_embed), self.domain_a(self.domain_embed).T
+            self.range_a(range_embed.squeeze(0)), self.domain_a(domain_embed.squeeze(0)).T
         ) / (math.sqrt(ATTN_DIM) * TEMP)
         a = torch.tanh(a_logits) * SCALE_MAX
 
         b_logits = torch.matmul(
-            self.range_b(self.range_embed), self.domain_b(self.domain_embed).T
+            self.range_b(range_embed.squeeze(0)), self.domain_b(domain_embed.squeeze(0)).T
         ) / (math.sqrt(ATTN_DIM) * TEMP)
-        b_shift = torch.tanh(b_logits)
+        #b_shift = torch.tanh(b_logits)
+        b_shift = b_logits
 
         domain_transformed = (
             a.view(1, N_RANGE, N_DOMAIN, 1) * domain_down.view(batch_size, 1, N_DOMAIN, -1)
