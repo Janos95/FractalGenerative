@@ -141,7 +141,6 @@ class PIFSModel(nn.Module):
         b_logits = torch.matmul(
             self.range_b(range_embed.squeeze(0)), self.domain_b(domain_embed.squeeze(0)).T
         ) / (math.sqrt(ATTN_DIM) * TEMP)
-        #b_shift = torch.tanh(b_logits)
         b_shift = b_logits
 
         domain_transformed = (
