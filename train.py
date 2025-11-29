@@ -9,14 +9,12 @@ from torch import nn, optim
 from torchvision import datasets, transforms
 
 
-# Image/block sizes
-IMG_SIZE = 32
+IMG_SIZE = 28
 DOMAIN_SIZE = 4
 RANGE_SIZE = 2
-N_DOMAIN = (IMG_SIZE // DOMAIN_SIZE) ** 2  # 8x8 = 64
-N_RANGE = (IMG_SIZE // RANGE_SIZE) ** 2  # 16x16 = 256
+N_DOMAIN = (IMG_SIZE // DOMAIN_SIZE) ** 2
+N_RANGE = (IMG_SIZE // RANGE_SIZE) ** 2
 
-# Model hyperparameters
 EMBED_DIM = 64
 ATTN_DIM = 32
 SCALE_MAX = 1.5
@@ -47,18 +45,12 @@ class PIFSModel(nn.Module):
         self.domain_b = nn.Linear(EMBED_DIM, ATTN_DIM, bias=False)
 
     def forward(self, img: torch.Tensor) -> torch.Tensor:
-        """
-        img: (B, 1, 32, 32)
-        returns reconstructed image with same shape.
-        """
         batch_size, _, h, w = img.shape
-        assert h == IMG_SIZE and w == IMG_SIZE, "Only 32x32 images are supported."
+        assert h == IMG_SIZE and w == IMG_SIZE, "Only 28x28 images are supported."
 
-        # Domain blocks: (B, N_DOMAIN, DOMAIN_SIZE*DOMAIN_SIZE)
         domain_tokens = F.unfold(img, kernel_size=DOMAIN_SIZE, stride=DOMAIN_SIZE)
-        domain_tokens = domain_tokens.transpose(1, 2)  # (B, N_DOMAIN, DOMAIN_SIZE*DOMAIN_SIZE)
+        domain_tokens = domain_tokens.transpose(1, 2)
 
-        # Downsample domain blocks to RANGE_SIZE via average pooling -> (B, N_DOMAIN, RANGE_SIZE*RANGE_SIZE)
         domain_view = domain_tokens.contiguous().view(
             batch_size * N_DOMAIN, 1, DOMAIN_SIZE, DOMAIN_SIZE
         )
@@ -66,36 +58,32 @@ class PIFSModel(nn.Module):
         domain_down = F.avg_pool2d(domain_view, kernel_size=pool_kernel, stride=pool_kernel)
         domain_down = domain_down.view(batch_size, N_DOMAIN, RANGE_SIZE * RANGE_SIZE)
 
-        # Attention weights gamma over domains for each range (convex over domains).
-        range_proj = self.range_q(self.range_embed)  # (N_RANGE, ATTN_DIM)
-        domain_proj = self.domain_k(self.domain_embed)  # (N_DOMAIN, ATTN_DIM)
+        range_proj = self.range_q(self.range_embed)
+        domain_proj = self.domain_k(self.domain_embed)
         gamma_logits = torch.matmul(range_proj, domain_proj.T) / (
             math.sqrt(ATTN_DIM) * TEMP
         )
-        gamma = torch.softmax(gamma_logits, dim=1)  # (N_RANGE, N_DOMAIN)
+        gamma = torch.softmax(gamma_logits, dim=1)
 
-        # Affine coefficients per range-domain pair (bounded scaling).
         a_logits = torch.matmul(
             self.range_a(self.range_embed), self.domain_a(self.domain_embed).T
         ) / (math.sqrt(ATTN_DIM) * TEMP)
-        a = torch.tanh(a_logits) * SCALE_MAX  # (N_RANGE, N_DOMAIN)
+        a = torch.tanh(a_logits) * SCALE_MAX
 
         b_logits = torch.matmul(
             self.range_b(self.range_embed), self.domain_b(self.domain_embed).T
         ) / (math.sqrt(ATTN_DIM) * TEMP)
-        b_shift = torch.tanh(b_logits)  # (N_RANGE, N_DOMAIN)
+        b_shift = torch.tanh(b_logits)
 
         domain_transformed = (
             a.view(1, N_RANGE, N_DOMAIN, 1) * domain_down.view(batch_size, 1, N_DOMAIN, -1)
             + b_shift.view(1, N_RANGE, N_DOMAIN, 1)
-        )  # (B, N_RANGE, N_DOMAIN, RANGE_SIZE*RANGE_SIZE)
+        )
 
-        # Aggregate contributions for each range block: gamma^T @ domain_transformed
-        gamma_batched = gamma.view(1, N_RANGE, N_DOMAIN, 1)  # (1, N_RANGE, N_DOMAIN, 1)
-        range_blocks = (gamma_batched * domain_transformed).sum(dim=2)  # (B, N_RANGE, 16)
-        range_blocks = range_blocks.permute(0, 2, 1)  # (B, 16, N_RANGE) for folding
+        gamma_batched = gamma.view(1, N_RANGE, N_DOMAIN, 1)
+        range_blocks = (gamma_batched * domain_transformed).sum(dim=2)
+        range_blocks = range_blocks.permute(0, 2, 1)
 
-        # Reassemble image
         recon = F.fold(
             range_blocks,
             output_size=(IMG_SIZE, IMG_SIZE),
@@ -115,18 +103,13 @@ def psnr(recon: torch.Tensor, target: torch.Tensor) -> float:
 def main() -> None:
     torch.manual_seed(SEED)
 
-    transform = transforms.Compose(
-        [
-            transforms.Resize(IMG_SIZE),
-            transforms.ToTensor(),
-        ]
-    )
+    transform = transforms.ToTensor()
     dataset = datasets.MNIST(
         root=str(DATA_DIR), train=True, download=True, transform=transform
     )
     idx = torch.randint(len(dataset), (1,)).item()
     target_img, _ = dataset[idx]
-    target = target_img.unsqueeze(0).to(DEVICE)  # (1, 1, 32, 32)
+    target = target_img.unsqueeze(0).to(DEVICE)
 
     model = PIFSModel().to(DEVICE)
     optimizer = optim.Adam(model.parameters(), lr=LR)
