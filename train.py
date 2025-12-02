@@ -27,7 +27,8 @@ LATENT_DIM = 128
 DECODER_HIDDEN = 256
 NUM_XBLOCKS = 2
 NUM_HEADS = 4
-BATCH_SIZE = 8
+BATCH_SIZE = 64
+NUM_PROJECTIONS = 512
 CLAMP_B = False
 
 DEVICE = torch.device(
@@ -176,6 +177,27 @@ def psnr(recon: torch.Tensor, target: torch.Tensor) -> float:
     return float(10 * torch.log10(1.0 / (mse + 1e-8)).item())
 
 
+def sliced_wasserstein_distance(
+    x: torch.Tensor, y: torch.Tensor, num_projections: int = NUM_PROJECTIONS
+) -> torch.Tensor:
+    assert x.shape == y.shape, "Inputs must have the same shape for Sliced Wasserstein."
+    batch, channels, height, width = x.shape
+    x_flat = x.view(batch, -1)
+    y_flat = y.view(batch, -1)
+    dim = x_flat.shape[1]
+
+    projections = torch.randn(num_projections, dim, device=x.device)
+    projections = projections / (projections.norm(dim=1, keepdim=True) + 1e-8)
+
+    x_proj = x_flat @ projections.transpose(0, 1)
+    y_proj = y_flat @ projections.transpose(0, 1)
+
+    x_sorted, _ = x_proj.sort(dim=0)
+    y_sorted, _ = y_proj.sort(dim=0)
+
+    return (x_sorted - y_sorted).pow(2).mean()
+
+
 def main() -> None:
     torch.manual_seed(SEED)
 
@@ -195,7 +217,7 @@ def main() -> None:
         target_batch = target.expand(BATCH_SIZE, -1, -1, -1)
 
         recon = model(target_batch, z)
-        loss = F.mse_loss(recon, target_batch)
+        loss = sliced_wasserstein_distance(recon, target_batch)
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
