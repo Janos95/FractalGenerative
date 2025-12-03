@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import math
+from itertools import cycle
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from torch import nn, optim
+from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
+from torchvision.utils import save_image
 
 
 IMG_SIZE = 28
@@ -27,7 +30,7 @@ LATENT_DIM = 128
 DECODER_HIDDEN = 256
 NUM_XBLOCKS = 2
 NUM_HEADS = 4
-BATCH_SIZE = 64
+BATCH_SIZE = 512
 NUM_PROJECTIONS = 512
 CLAMP_B = False
 
@@ -177,25 +180,30 @@ def psnr(recon: torch.Tensor, target: torch.Tensor) -> float:
     return float(10 * torch.log10(1.0 / (mse + 1e-8)).item())
 
 
-def sliced_wasserstein_distance(
-    x: torch.Tensor, y: torch.Tensor, num_projections: int = NUM_PROJECTIONS
-) -> torch.Tensor:
-    assert x.shape == y.shape, "Inputs must have the same shape for Sliced Wasserstein."
-    batch, channels, height, width = x.shape
-    x_flat = x.view(batch, -1)
-    y_flat = y.view(batch, -1)
-    dim = x_flat.shape[1]
+class SlicedWassersteinDistance:
+    def __init__(
+        self, num_projections: int, dim: int, device: torch.device
+    ) -> None:
+        self.num_projections = num_projections
+        self.dim = dim
+        self.device = device
+        
+        projections = torch.randn(num_projections, dim, device=device)
+        self._projections = projections / (projections.norm(dim=1, keepdim=True) + 1e-8)
 
-    projections = torch.randn(num_projections, dim, device=x.device)
-    projections = projections / (projections.norm(dim=1, keepdim=True) + 1e-8)
+    def __call__(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        assert x.shape == y.shape, "Inputs must have the same shape for Sliced Wasserstein."
+        batch, channels, height, width = x.shape
+        x_flat = x.view(batch, -1)
+        y_flat = y.view(batch, -1)
+        
+        x_proj = x_flat @ self._projections.transpose(0, 1)
+        y_proj = y_flat @ self._projections.transpose(0, 1)
 
-    x_proj = x_flat @ projections.transpose(0, 1)
-    y_proj = y_flat @ projections.transpose(0, 1)
+        x_sorted, _ = x_proj.sort(dim=0)
+        y_sorted, _ = y_proj.sort(dim=0)
 
-    x_sorted, _ = x_proj.sort(dim=0)
-    y_sorted, _ = y_proj.sort(dim=0)
-
-    return (x_sorted - y_sorted).pow(2).mean()
+        return (x_sorted - y_sorted).pow(2).mean()
 
 
 def main() -> None:
@@ -205,36 +213,43 @@ def main() -> None:
     dataset = datasets.MNIST(
         root=str(DATA_DIR), train=True, download=True, transform=transform
     )
-    idx = torch.randint(len(dataset), (1,)).item()
-    target_img, _ = dataset[idx]
-    target = target_img.unsqueeze(0).to(DEVICE)
+    loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, drop_last=True)
+    data_iter = cycle(loader)
 
     model = PIFSModel().to(DEVICE)
     optimizer = optim.Adam(model.parameters(), lr=LR)
+    swd = SlicedWassersteinDistance(
+        num_projections=NUM_PROJECTIONS, dim=1 * IMG_SIZE * IMG_SIZE, device=DEVICE
+    )
 
     for step in range(1, TRAIN_STEPS + 1):
-        z = torch.randn(BATCH_SIZE, LATENT_DIM, device=DEVICE)
-        target_batch = target.expand(BATCH_SIZE, -1, -1, -1)
+        input_batch, _ = next(data_iter)
+        compare_batch, _ = next(data_iter)
+        input_batch = input_batch.to(DEVICE)
+        compare_batch = compare_batch.to(DEVICE)
 
-        recon = model(target_batch, z)
-        loss = sliced_wasserstein_distance(recon, target_batch)
+        z = torch.randn(input_batch.size(0), LATENT_DIM, device=DEVICE)
+
+        recon = model(input_batch, z)
+        loss = swd(recon, compare_batch)
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
 
         if step % 50 == 0 or step == 1:
-            print(f"step {step:04d} - mse {loss.item():.6f}")
+            print(f"step {step:04d} - swd {loss.item():.6f}")
 
     with torch.no_grad():
-        z_sample = torch.randn(1, LATENT_DIM, device=DEVICE)
-        range_emb, domain_emb = model.embeddings_from_z(z_sample)
-        iter_img = torch.rand_like(target)
+        iter_img = torch.rand(1, 1, IMG_SIZE, IMG_SIZE, device=DEVICE)
         for _ in range(16):
+            z_sample = torch.randn(1, LATENT_DIM, device=DEVICE)
+            range_emb, domain_emb = model.embeddings_from_z(z_sample)
             iter_img = model.apply_map(iter_img, range_emb, domain_emb)
 
-        final_psnr = psnr(iter_img, target)
-        print(f"PSNR after 16 iterations from noise: {final_psnr:.2f} dB")
+        out_path = Path("iter_reconstruction.png")
+        save_image(iter_img.clamp(0, 1), out_path)
+        print(f"Saved 16-step reconstruction to {out_path.resolve()}")
 
 
 if __name__ == "__main__":
